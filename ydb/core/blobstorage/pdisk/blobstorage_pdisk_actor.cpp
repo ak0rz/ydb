@@ -45,9 +45,10 @@ void CreatePDiskActor(TExecutorThread& executorThread,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
         const TIntrusivePtr<TPDiskConfig> &cfg,
         const NPDisk::TMainKey &mainKey,
-        ui32 pDiskID, ui32 poolId, ui32 nodeId) {
+        ui32 pDiskID, ui32 poolId, ui32 nodeId, std::shared_ptr<IIOEngine> ioEngine) {
     TActorId actorId = executorThread.RegisterActor(CreatePDisk(cfg, mainKey, cfg->MetadataOnly
-        ? MakeIntrusive<NMonitoring::TDynamicCounters>() : counters), TMailboxType::ReadAsFilled, poolId);
+        ? MakeIntrusive<NMonitoring::TDynamicCounters>() : counters, std::move(ioEngine)),
+        TMailboxType::ReadAsFilled, poolId);
 
     TActorId pDiskServiceId = MakeBlobStoragePDiskID(nodeId, pDiskID);
 
@@ -71,6 +72,7 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
     NPDisk::TMainKey MainKey;
     TList<TInitQueueItem> InitQueue;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> PDiskCounters;
+    const std::shared_ptr<IIOEngine> IOEngine;
     TIntrusivePtr<TPDisk> PDisk;
     bool IsMagicAlreadyChecked = false;
 
@@ -201,12 +203,14 @@ public:
     }
 
     TPDiskActor(const TIntrusivePtr<TPDiskConfig>& cfg, const NPDisk::TMainKey& mainKey,
-            const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
+            const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+            std::shared_ptr<IIOEngine> ioEngine)
         : Cfg(cfg)
         , MainKey(mainKey)
         , PDiskCounters(GetServiceCounters(counters, "pdisks")
                 ->GetSubgroup("pdisk", Sprintf("%09" PRIu32, (ui32)cfg->PDiskId))
                 ->GetSubgroup("media", to_lower(cfg->PDiskCategory.TypeStrShort())))
+        , IOEngine(std::move(ioEngine))
     {
         Y_VERIFY(MainKey.IsInitialized);
     }
@@ -248,7 +252,7 @@ public:
     }
 
     void StartPDiskThread() {
-        PDisk = new TPDisk(PCtx, Cfg, PDiskCounters);
+        PDisk = new TPDisk(PCtx, Cfg, PDiskCounters, IOEngine);
 
         RealtimeFlag.RemoveSources();
         DeviceFlag.RemoveSources();
@@ -363,7 +367,7 @@ public:
         } else {
             RealtimeFlag.RemoveSources();
             DeviceFlag.RemoveSources();
-            PDisk.Reset(new TPDisk(PCtx, Cfg, PDiskCounters));
+            PDisk.Reset(new TPDisk(PCtx, Cfg, PDiskCounters, IOEngine));
             PDisk->Initialize();
             Y_VERIFY_S(PDisk->PDiskThread.Running(), PCtx->PDiskLogPrefix);
 
@@ -568,7 +572,7 @@ public:
         } else {
             RealtimeFlag.RemoveSources();
             DeviceFlag.RemoveSources();
-            PDisk.Reset(new TPDisk(PCtx, Cfg, PDiskCounters));
+            PDisk.Reset(new TPDisk(PCtx, Cfg, PDiskCounters, IOEngine));
             PDisk->Initialize();
             Y_VERIFY_S(PDisk->PDiskThread.Running(), PCtx->PDiskLogPrefix);
 
@@ -1405,9 +1409,11 @@ public:
 
             TExecutorThread& executorThread = actorCtx.ExecutorThread;
 
+            auto ioEngine = IOEngine;
             PassAway();
 
-            CreatePDiskActor(executorThread, counters, actorCfg, newMainKey, pdiskId, poolId, nodeId);
+            CreatePDiskActor(executorThread, counters, actorCfg, newMainKey, pdiskId, poolId, nodeId,
+                std::move(ioEngine));
 
             Send(ev->Sender, new TEvBlobStorage::TEvNotifyWardenPDiskRestarted(pdiskId));
         }
@@ -1723,22 +1729,31 @@ public:
 // PDisk Creation
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 IActor* CreatePDisk(const TIntrusivePtr<TPDiskConfig> &cfg, const NPDisk::TMainKey &mainKey,
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters) {
-    return new NPDisk::TPDiskActor(cfg, mainKey, counters);
+        const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+        std::shared_ptr<NPDisk::IIOEngine> ioEngine) {
+    return new NPDisk::TPDiskActor(cfg, mainKey, counters, std::move(ioEngine));
 }
 
 namespace {
     class TPDiskSubsystem final : public IPDiskSubsystem {
     public:
+        explicit TPDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine)
+            : IOEngine(std::move(ioEngine))
+        {}
+
         void Start(const TActorContext& ctx, ui32 pdiskId, const TIntrusivePtr<TPDiskConfig>& config,
                 const NPDisk::TMainKey& mainKey, ui32 poolId, ui32 nodeId) override {
-            CreatePDiskActor(ctx.ExecutorThread, AppData(ctx)->Counters, config, mainKey, pdiskId, poolId, nodeId);
+            CreatePDiskActor(ctx.ExecutorThread, AppData(ctx)->Counters, config, mainKey, pdiskId, poolId, nodeId,
+                IOEngine);
         }
+
+    private:
+        const std::shared_ptr<NPDisk::IIOEngine> IOEngine;
     };
 }
 
-std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem() {
-    return std::make_unique<TPDiskSubsystem>();
+std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine) {
+    return std::make_unique<TPDiskSubsystem>(std::move(ioEngine));
 }
 
 

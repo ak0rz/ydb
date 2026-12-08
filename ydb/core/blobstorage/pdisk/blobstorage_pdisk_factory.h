@@ -11,6 +11,10 @@ namespace NActors {
 
 namespace NKikimr {
 
-std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem();
+namespace NPDisk {
+class IIOEngine;
+}
+
+std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine = {});
 
 } // NKikimr

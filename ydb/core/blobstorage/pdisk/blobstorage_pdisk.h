@@ -24,8 +24,13 @@
 
 namespace NKikimr {
 
+namespace NPDisk {
+class IIOEngine;
+}
+
 IActor* CreatePDisk(const TIntrusivePtr<TPDiskConfig> &cfg, const NPDisk::TMainKey &mainKey,
-    const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters);
+    const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+    std::shared_ptr<NPDisk::IIOEngine> ioEngine = {});
 
 struct TPDiskMon;
 namespace NPDisk {
