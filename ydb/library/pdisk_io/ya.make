@@ -32,15 +32,13 @@ IF (OS_WINDOWS)
 ENDIF(OS_WINDOWS)
 
 PEERDIR(
-    contrib/libs/lz4
-    contrib/libs/snappy
     ydb/library/actors/core
     ydb/library/actors/wilson
     library/cpp/containers/stack_vector
     library/cpp/monlib/dynamic_counters
     library/cpp/threading/queue
     ydb/core/debug
-    ydb/library/pdisk_io/protos
+    ydb/library/pdisk_io/sector_map
 )
 
 SRCS(
@@ -50,12 +48,8 @@ SRCS(
     aio_map.cpp
     buffers.cpp
     buffers.h
-    device_type.cpp
-    device_type.h
     drivedata.cpp
     drivedata.h
-    sector_map.cpp
-    sector_map.h
     uring_operation.h
     uring_operation.cpp
     uring_router_client.h
