@@ -1,11 +1,16 @@
 #include "../private.h"
+#include "helpers.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/scope.h>
+#include <util/system/file.h>
+#include <util/system/tempfile.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -260,6 +265,27 @@ struct TFixture {
 
     const std::shared_ptr<TScript> Script;
     const std::shared_ptr<IIOEngine> Engine;
+};
+
+struct TNativeFixture {
+    TTempFileHandle Temp = TTempFileHandle::InCurrentDir("shared-io-engine");
+    TFileHandle File;
+    std::shared_ptr<IIOEngine> Engine;
+
+    explicit TNativeFixture(bool uring,
+            const NIOEngineTest::TNativeEngineConfig& config = {.Workers = 2, .QueueDepth = 8}) {
+        Temp.Resize(8192);
+        Temp.Flush();
+        File = TFileHandle(Temp.Name(), OpenExisting | RdWr | DirectAligned | Sync);
+        UNIT_ASSERT(File.IsOpen());
+        Engine = NIOEngineTest::CreateNativeEngine(uring, config);
+    }
+
+    ~TNativeFixture() {
+        if (Engine) {
+            Engine->StopAsync().wait();
+        }
+    }
 };
 
 } // anonymous namespace
@@ -662,4 +688,105 @@ Y_UNIT_TEST_SUITE(TSharedIOEngine) {
         UNIT_ASSERT_VALUES_EQUAL(completed->load(), accepted->load());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Engine->GetStats().Accepted, fixture.Engine->GetStats().Completed);
     }
+
+#if defined(__linux__)
+    void NativeWriteReadShortReadAndDiscard(bool uring) {
+        TNativeFixture fixture(uring);
+        if (!fixture.Engine) {
+            return;
+        }
+        auto context = fixture.Engine->CreateIOContext(static_cast<FHANDLE>(fixture.File));
+        std::shared_ptr<void> buffer(std::aligned_alloc(4096, 8192), std::free);
+        UNIT_ASSERT(buffer);
+        std::memset(buffer.get(), 'x', 8192);
+        TAnswer write, barrier, read, eof, shortRead, discard;
+        Submit(*context, EIOOperation::Write, 0, write, nullptr, buffer.get(), 4096, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(write.Get().Error, 0);
+        Barrier(*context, barrier);
+        UNIT_ASSERT_VALUES_EQUAL(barrier.Get().Error, 0);
+        std::memset(buffer.get(), 0, 8192);
+        Submit(*context, EIOOperation::Read, 0, read, nullptr, buffer.get(), 4096, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(read.Get().BytesTransferred, 4096);
+        UNIT_ASSERT_VALUES_EQUAL(std::memcmp(buffer.get(), TString(4096, 'x').data(), 4096), 0);
+        Submit(*context, EIOOperation::Read, 8192, eof, nullptr, buffer.get(), 4096, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(eof.Get().Error, EIO);
+        Submit(*context, EIOOperation::Read, 4096, shortRead, nullptr, buffer.get(), 8192, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(shortRead.Get().Error, EIO);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Engine->GetStats().StartedDiscardWorkers, 0);
+        Submit(*context, EIOOperation::Discard, 0, discard);
+        const auto result = discard.Get();
+        UNIT_ASSERT_C(result.Error == ENOTTY || result.Error == EOPNOTSUPP,
+            "regular-file discard should be unsupported, got " << result.Error);
+        UNIT_ASSERT(context->CloseAsync().wait_for(10s) == std::future_status::ready);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Engine->GetStats().StartedDiscardWorkers, 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Engine->GetStats().AsyncDiscards, 0);
+    }
+
+    Y_UNIT_TEST(NativeLibaioWriteReadShortReadAndBlockingDiscard) {
+        NativeWriteReadShortReadAndDiscard(false);
+    }
+
+    Y_UNIT_TEST(NativeUringWriteReadShortReadAndDiscard) {
+        NativeWriteReadShortReadAndDiscard(true);
+    }
+
+    void NativeSaturatedQueueAndClose(bool uring) {
+        TNativeFixture fixture(uring, {.Workers = 2, .QueueDepth = 2, .BatchSize = 8});
+        if (!fixture.Engine) {
+            return;
+        }
+        struct TRead {
+            std::shared_ptr<IIOContext> Context;
+            std::unique_ptr<TAnswer> Answer;
+        };
+        std::vector<TRead> reads;
+        for (unsigned i = 0; i < 32; ++i) {
+            auto context = fixture.Engine->CreateIOContext(static_cast<FHANDLE>(fixture.File),
+                {.MaxInFlight = 1, .MaxPending = 4});
+            auto answer = std::make_unique<TAnswer>();
+            std::shared_ptr<void> buffer(std::aligned_alloc(4096, 4096), std::free);
+            UNIT_ASSERT(buffer);
+            Submit(*context, EIOOperation::Read, 0, *answer, nullptr, buffer.get(), 4096, buffer);
+            if (i % 3 == 0) {
+                context->CloseAsync();
+            }
+            reads.push_back({std::move(context), std::move(answer)});
+        }
+        for (auto& read : reads) {
+            const auto result = read.Answer->Get();
+            UNIT_ASSERT(result.Error == 0 || result.Error == ECANCELED);
+            if (!result.Error) {
+                UNIT_ASSERT_VALUES_EQUAL(result.BytesTransferred, 4096);
+            }
+            UNIT_ASSERT(read.Context->CloseAsync().wait_for(10s) == std::future_status::ready);
+        }
+    }
+
+    Y_UNIT_TEST(NativeLibaioSaturatedQueueAndClose) {
+        NativeSaturatedQueueAndClose(false);
+    }
+
+    Y_UNIT_TEST(NativeUringSaturatedQueueAndClose) {
+        NativeSaturatedQueueAndClose(true);
+    }
+
+    Y_UNIT_TEST(NativeUringOversizedRequestDoesNotTruncateItsLength) {
+        TNativeFixture fixture(true);
+        if (!fixture.Engine) {
+            return;
+        }
+        auto context = fixture.Engine->CreateIOContext(static_cast<FHANDLE>(fixture.File));
+        std::shared_ptr<void> buffer(std::aligned_alloc(4096, 4096), std::free);
+        UNIT_ASSERT(buffer);
+        std::memset(buffer.get(), 'x', 4096);
+        TAnswer rejected, read;
+        const auto size = std::uint64_t{std::numeric_limits<unsigned>::max()} + 4097;
+        Submit(*context, EIOOperation::Write, 0, rejected, nullptr, buffer.get(), size, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.Get().Error, EINVAL);
+        Submit(*context, EIOOperation::Read, 0, read, nullptr, buffer.get(), 4096, buffer);
+        UNIT_ASSERT_VALUES_EQUAL(read.Get().Error, 0);
+        UNIT_ASSERT_VALUES_EQUAL(std::memcmp(buffer.get(), TString(4096, '\0').data(), 4096), 0);
+        context->CloseAsync().get();
+    }
+#endif
 }
