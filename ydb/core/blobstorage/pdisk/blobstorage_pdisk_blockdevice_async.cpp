@@ -1055,6 +1055,14 @@ protected:
         doneEvent.WaitI();
     }
 
+    void CachedPreadAsync(void *data, ui32 size, ui64 offset, TCompletionAction *action,
+            TReqId reqId, NWilson::TTraceId *traceId) override {
+        PreadAsync(data, size, offset, action, reqId, traceId);
+    }
+
+    void ClearCache() override {}
+    void EraseCacheRange(ui64, ui64) override {}
+
     void PwriteSync(const void *data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId *traceId) override {
         TSignalEvent doneEvent;
         PwriteAsync(data, size, offset, new TCompletionSignal(&doneEvent), reqId, traceId);
@@ -1269,7 +1277,7 @@ protected:
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TCachedBlockDevice
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-class TCachedBlockDevice : public TRealBlockDevice {
+class TCachedBlockDevice : public IBlockDevice {
 
     class TCachedReadCompletion : public TCompletionAction {
         TCachedBlockDevice &CachedBlockDevice;
@@ -1347,6 +1355,9 @@ class TCachedBlockDevice : public TRealBlockDevice {
     static constexpr ui64 MaxCount = 500ull;
     static constexpr ui64 MaxReadsInFly = 2;
 
+    THolder<IBlockDevice> Device;
+    TPDiskMon& Mon;
+    std::shared_ptr<TPDiskCtx> PCtx;
     TMutex CacheMutex;
     TLogCache Cache; // cache records MUST NOT cross chunk boundaries
     TMultiMap<ui64, TRead> ReadsForOffset;
@@ -1393,18 +1404,54 @@ class TCachedBlockDevice : public TRealBlockDevice {
     }
 
 public:
-    TCachedBlockDevice(const TString &path, TPDiskMon &mon, ui64 reorderingCycles,
-            ui64 seekCostNs, ui64 deviceInFlight, TDeviceMode::TFlags flags, ui32 maxQueuedCompletionActions,
-            ui32 completionThreadsCount, TIntrusivePtr<TSectorMap> sectorMap, ui64 pDiskBufferSize,
-            TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
-            std::optional<TCpuMask> threadAffinity = std::nullopt)
-        : TRealBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
-                maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, readOnly,
-                useBytesFlightControl,
-                std::move(threadAffinity))
+    TCachedBlockDevice(THolder<IBlockDevice> device, TPDiskMon& mon, TPDisk* pdisk)
+        : Device(std::move(device))
+        , Mon(mon)
         , ReadsInFly(0)
         , PDisk(pdisk)
     {}
+
+    void Initialize(std::shared_ptr<TPDiskCtx> pCtx) override {
+        PCtx = pCtx;
+        Device->Initialize(std::move(pCtx));
+    }
+
+    bool IsGood() override { return Device->IsGood(); }
+    int GetLastErrno() override { return Device->GetLastErrno(); }
+    bool GetIsTrimEnabled() override { return Device->GetIsTrimEnabled(); }
+    TDriveData GetDriveData() override { return Device->GetDriveData(); }
+    ui32 GetPDiskId() override { return Device->GetPDiskId(); }
+    void SetWriteCache(bool enabled) override { Device->SetWriteCache(enabled); }
+    TString DebugInfo() override { return Device->DebugInfo(); }
+    TFileHandle DuplicateFd() override { return Device->DuplicateFd(); }
+
+    void PreadSync(void* data, ui32 size, ui64 offset, TReqId reqId, NWilson::TTraceId* traceId) override {
+        Device->PreadSync(data, size, offset, reqId, traceId);
+    }
+    void PwriteSync(const void* data, ui64 size, ui64 offset, TReqId reqId, NWilson::TTraceId* traceId) override {
+        Device->PwriteSync(data, size, offset, reqId, traceId);
+    }
+    void TrimSync(ui64 size, ui64 offset) override { Device->TrimSync(size, offset); }
+    void PreadAsync(void* data, ui32 size, ui64 offset, TCompletionAction* action,
+            TReqId reqId, NWilson::TTraceId* traceId) override {
+        Device->PreadAsync(data, size, offset, action, reqId, traceId);
+    }
+    void PwriteAsync(const void* data, ui64 size, ui64 offset, TCompletionAction* action,
+            TReqId reqId, NWilson::TTraceId* traceId) override {
+        Device->PwriteAsync(data, size, offset, action, reqId, traceId);
+    }
+    void FlushAsync(TCompletionAction* action, TReqId reqId) override {
+        Device->FlushAsync(action, reqId);
+    }
+    void NoopAsync(TCompletionAction* action, TReqId reqId) override {
+        Device->NoopAsync(action, reqId);
+    }
+    void NoopAsyncHackForLogReader(TCompletionAction* action, TReqId reqId) override {
+        Device->NoopAsyncHackForLogReader(action, reqId);
+    }
+    void TrimAsync(ui64 size, ui64 offset, TCompletionAction* action, TReqId reqId) override {
+        Device->TrimAsync(size, offset, action, reqId);
+    }
 
     void ExecRead(TCachedReadCompletion *completion, TActorSystem *) {
         Y_ASSERT(PDisk);
@@ -1525,7 +1572,7 @@ public:
     }
 
     void Stop() override {
-        TRealBlockDevice::Stop();
+        Device->Stop();
         CurrentReads.clear();
         for (auto it = ReadsForOffset.begin(); it != ReadsForOffset.end(); ++it) {
             if (it->second.CompletionAction) {
@@ -1541,10 +1588,10 @@ IBlockDevice* CreateRealBlockDevice(const TString &path, TPDiskMon &mon, ui64 re
         ui32 completionThreadsCount, TIntrusivePtr<TSectorMap> sectorMap, ui64 pDiskBufferSize,
         TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
         std::optional<TCpuMask> threadAffinity) {
-    return new TCachedBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
-            maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, pdisk, readOnly,
-            useBytesFlightControl,
-            std::move(threadAffinity));
+    THolder<IBlockDevice> device(new TRealBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
+        maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, readOnly,
+        useBytesFlightControl, std::move(threadAffinity)));
+    return new TCachedBlockDevice(std::move(device), mon, pdisk);
 }
 
 IBlockDevice* CreateRealBlockDeviceWithDefaults(const TString &path, TPDiskMon &mon, TDeviceMode::TFlags flags,
