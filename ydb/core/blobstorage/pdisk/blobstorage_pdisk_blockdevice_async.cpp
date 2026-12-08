@@ -2,6 +2,7 @@
 #include <ydb/library/pdisk_io/buffers.h>
 #include "blobstorage_pdisk_completion_impl.h"
 #include "blobstorage_pdisk_impl.h"
+#include "blobstorage_pdisk_io_accounting.h"
 #include "blobstorage_pdisk_log_cache.h"
 #include "blobstorage_pdisk_mon.h"
 #include "blobstorage_pdisk_thread.h"
@@ -431,16 +432,6 @@ class TRealBlockDevice : public IBlockDevice {
 
     class TSharedCallback : public ICallback {
         ui64 NextPossibleNoop = 0;
-        ui64 EndOffset = 0;
-        NHPTimer::STime PrevEventGotAtCycle = HPNow();
-        NHPTimer::STime PrevEstimationAtCycle = HPNow();
-        ui64 PrevEstimatedCostNs = 0;
-        ui64 PrevActualCostNs = 0;
-
-        // Per-window accumulators for the merged (cross-source) device
-        // overestimation ratio; reset every ~15s window (see Exec below).
-        ui64 MergedEstimatedNs = 0;
-        ui64 MergedActualNs = 0;
 
         TCompletionAction* WaitingNoops[MaxWaitingNoops] = {nullptr};
         // The first failed completion that its action cannot handle, that is one that moves the device to the error
@@ -450,29 +441,14 @@ class TRealBlockDevice : public IBlockDevice {
         TString FailedCompletionReason;
         TRealBlockDevice &Device;
         std::shared_ptr<TPDiskCtx> &PCtx;
+        TPDiskIoAccounting Accounting;
 
     public:
         TSharedCallback(TRealBlockDevice &device)
             : Device(device)
             , PCtx(device.PCtx)
+            , Accounting(device.PCtx, device.Mon, device.SeekCostNs, false)
         {}
-
-        // Whether the merged (cross-source) overestimation metric should be published
-        // via the legacy DeviceOverestimationRatio/DeviceNonperformanceMs sensors.
-        // Backed by an ICB control (default: enabled) so it can be toggled at runtime,
-        // without a cluster restart, in case the merged metric misbehaves.
-        bool UseDeviceOverestimationRatioMerged() const {
-            if (PCtx && PCtx->ActorSystem) {
-                if (auto *appData = PCtx->ActorSystem->AppData<TAppData>()) {
-                    if (appData->Icb) {
-                        if (auto control = appData->Icb->PDiskControls.UseDeviceOverestimationRatioMerged.AtomicLoad()) {
-                            return control->Get() != 0;
-                        }
-                    }
-                }
-            }
-            return true;
-        }
 
         void FillCompletionAction(TCompletionAction *action, IAsyncIoOperation *op, EIoResult result) {
             action->TraceId = std::move(*op->GetTraceIdPtr());
@@ -518,14 +494,14 @@ class TRealBlockDevice : public IBlockDevice {
             Device.DecrementMonInFlight(op->GetType(), opSize);
             Device.FlightControl.MarkComplete(completionAction->OperationIdx, opSize);
 
-            NHPTimer::STime startCycle = Max(completionAction->SubmitTime, (i64)PrevEventGotAtCycle);
-            NHPTimer::STime durationCycles = (eventGotAtCycle > startCycle) ? eventGotAtCycle - startCycle : 0;
-            NHPTimer::STime totalExecutionCycles = durationCycles;
-            NHPTimer::STime totalCostNs = completionAction->CostNs;
-
-            bool isSeekExpected = (completionAction->SubmitTime
-                + (NHPTimer::STime)Device.SeekCostNs / (NHPTimer::STime)SeekCostNsToCyclesApproxDivisor
-                >= PrevEventGotAtCycle);
+            TDeviceIoSample sample;
+            sample.SubmitCycles = completionAction->SubmitTime;
+            sample.CompleteCycles = eventGotAtCycle;
+            sample.Offset = op->GetOffset();
+            sample.Size = opSize;
+            sample.IsWrite = op->GetType() != IAsyncIoOperation::EType::PRead;
+            sample.BaseCostNs = completionAction->CostNs;
+            Accounting.Account(sample);
 
             if (opSize == 0) { // Special case for flush operation, which is a read operation with 0 bytes size
                 if (op->GetType() == IAsyncIoOperation::EType::PRead) {
@@ -536,27 +512,6 @@ class TRealBlockDevice : public IBlockDevice {
                     Y_DEBUG_ABORT_S(PCtx->PDiskLogPrefix << "Threre must not be writes of size 0 in TRealBlockDevice");
                 }
             } else {
-                if ((ui64)op->GetOffset() != EndOffset) {
-                    isSeekExpected = true;
-                }
-                EndOffset = op->GetOffset() + opSize;
-
-                // Feed the merged (cross-source) device overestimation aggregator with
-                // a raw sample. BaseCostNs intentionally excludes any seek cost: the
-                // aggregator recomputes seek-expected based on its own merged,
-                // completion-ordered stream (which may include samples from IO_URING
-                // sources sharing the same physical device).
-                {
-                    TDeviceIoSample sample;
-                    sample.SubmitCycles = (ui64)completionAction->SubmitTime;
-                    sample.CompleteCycles = (ui64)eventGotAtCycle;
-                    sample.Offset = (ui64)op->GetOffset();
-                    sample.Size = opSize;
-                    sample.IsWrite = (op->GetType() != IAsyncIoOperation::EType::PRead);
-                    sample.BaseCostNs = completionAction->CostNs;
-                    Device.Mon.DeviceOverestimationMerged->Push(sample);
-                }
-
                 double duration = HPMilliSecondsFloat(HPNow() - completionAction->SubmitTime);
                 if (op->GetType() == IAsyncIoOperation::EType::PRead) {
                     NSan::Unpoison(op->GetData(), opSize);
@@ -584,11 +539,6 @@ class TRealBlockDevice : public IBlockDevice {
                 Device.Mon.L6.Set(duration > Device.Reordering, seqnoL6);
             }
 
-            if (isSeekExpected) {
-                Device.Mon.DeviceExpectedSeeks->Inc();
-                totalCostNs += Device.SeekCostNs;
-            }
-
             Device.IoContext->DestroyAsyncIoOperation(op);
             ui64 firstIncompleteIdx = Device.FlightControl.FirstIncompleteIdx();
             while (NextPossibleNoop < firstIncompleteIdx) {
@@ -607,55 +557,6 @@ class TRealBlockDevice : public IBlockDevice {
                 }
                 ++NextPossibleNoop;
             }
-            *Device.Mon.DeviceEstimatedCostNs += totalCostNs;
-            *Device.Mon.DeviceActualCostNs += HPNanoSeconds(totalExecutionCycles);
-
-            if (PrevEstimationAtCycle > eventGotAtCycle) {
-                PrevEstimationAtCycle = eventGotAtCycle;
-            }
-            if (HPMilliSeconds(eventGotAtCycle - PrevEstimationAtCycle) >= OverestimationWindowMs) {
-                ui64 estimated = (*Device.Mon.DeviceEstimatedCostNs - PrevEstimatedCostNs);
-                ui64 actual = (*Device.Mon.DeviceActualCostNs - PrevActualCostNs + OverestimationActualCostBiasNs);
-                const TOverestimationRatioResult ratioResult = ComputeOverestimationRatio(estimated, actual);
-
-                PrevEstimatedCostNs = *Device.Mon.DeviceEstimatedCostNs;
-                PrevActualCostNs = *Device.Mon.DeviceActualCostNs;
-                PrevEstimationAtCycle = eventGotAtCycle;
-                *Device.Mon.GetThreadCPU = ThreadCPUTime();
-
-                // Merge this window's samples (this PDisk block device thread plus
-                // any samples received from IO_URING sources sharing this physical
-                // device) and derive the same overestimation ratio for the merged
-                // stream. See blobstorage_pdisk_device_overestimation.h.
-                auto windowResult = Device.Mon.DeviceOverestimationMerged->ComputeAndReset(Device.SeekCostNs);
-                MergedEstimatedNs += windowResult.EstimatedNs;
-                MergedActualNs += windowResult.ActualNs + OverestimationActualCostBiasNs;
-                const TOverestimationRatioResult mergedRatioResult =
-                    ComputeOverestimationRatio(MergedEstimatedNs, MergedActualNs);
-                *Device.Mon.DeviceOverestimationRatioMerged = mergedRatioResult.OverestimationRatio;
-                *Device.Mon.DeviceNonperformanceMsMerged = mergedRatioResult.NonperformanceMs;
-                *Device.Mon.DeviceOverestimationDroppedSamples = Device.Mon.DeviceOverestimationMerged->GetDroppedSamples();
-                // Reset accumulators each window (unlike the legacy PDisk-only
-                // counters above, which are cumulative device-lifetime counters we
-                // diff against Prev*): this makes MergedEstimatedNs/MergedActualNs
-                // pure per-window sums, matching windowResult's own semantics.
-                MergedEstimatedNs = 0;
-                MergedActualNs = 0;
-
-                // The DeviceOverestimationRatio/DeviceNonperformanceMs sensors are the
-                // ones referenced by dashboards/alerts. By default (ICB control enabled)
-                // we publish the merged (cross-source) metric there instead of the
-                // legacy PDisk-only computation, since it accounts for IO_URING sources
-                // (DDisk / PersistentBuffer) sharing the same physical device. Disabling
-                // the control (no cluster restart required) reverts to the old behavior
-                // in case the new metric misbehaves.
-                const TOverestimationRatioResult& publishedResult = SelectPublishedOverestimationResult(
-                        UseDeviceOverestimationRatioMerged(), ratioResult, mergedRatioResult);
-                *Device.Mon.DeviceOverestimationRatio = publishedResult.OverestimationRatio;
-                *Device.Mon.DeviceNonperformanceMs = publishedResult.NonperformanceMs;
-            }
-
-            PrevEventGotAtCycle = eventGotAtCycle;
         }
 
         void Destroy() {
