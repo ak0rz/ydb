@@ -3,11 +3,17 @@
 
 #include <ydb/library/pdisk_io/sector_map.h>
 
+#include <memory>
+
 namespace NActors {
     struct TActorSetupCmd;
 }
 
 namespace NKikimr {
+
+namespace NPDisk {
+class IIOEngine;
+}
 
 struct TPDiskInfo {
     ui64 Version;
@@ -51,6 +57,8 @@ struct TFormatOptions {
     // the user-accessible size passed to FormatPDisk. Must be a multiple of the sector size and of
     // NPDisk::ChunkSizeAlignment.
     std::optional<ui32> PhysicalChunkSizeBytes = std::nullopt;
+    // Actor-driven formatting uses the same backend as the PDisk that requested it.
+    std::shared_ptr<NPDisk::IIOEngine> IOEngine = {};
 };
 
 // Throws yexception in case of errors

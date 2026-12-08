@@ -4,7 +4,7 @@
 #include "blobstorage_pdisk_thread.h"
 #include "blobstorage_pdisk_util_idlecounter.h"
 
-#include <ydb/library/pdisk_io/io_engine/io_engine.h>
+#include <ydb/library/pdisk_io/io_engine/sector_map/sector_map_engine.h>
 #include <ydb/library/pdisk_io/wcache.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 
@@ -153,7 +153,7 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
 
     TEngineDeviceState(const TString& path, TPDiskMon& mon, ui64 reordering,
             ui64 seekCost, ui64 inFlight, TDeviceMode::TFlags flags, ui32 maxQueued,
-            ui32 completions, ui64 bufferSize, bool readOnly, bool bytesFlight,
+            ui32 completions, TIntrusivePtr<TSectorMap> sectorMap, ui64 bufferSize, bool readOnly, bool bytesFlight,
             std::optional<TCpuMask> affinity, std::shared_ptr<IIOEngine> engine)
         : Path(path)
         , Mon(mon)
@@ -162,16 +162,21 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
         , InFlight(FastClp2(inFlight))
         , Flags(flags)
         , CompletionCount(completions)
+        , SectorMap(std::move(sectorMap))
         , BufferSize(bufferSize)
         , ReadOnly(readOnly)
         , BytesFlight(bytesFlight)
         , Affinity(std::move(affinity))
         , Engine(std::move(engine))
+        , MapEngine(dynamic_cast<ISectorMapIOEngine*>(Engine.get()))
         , Capacity(Max<ui64>(2, maxQueued) + 2 * InFlight + CompletionCount)
         , Idle(Mon.IdleLight)
     {
         Y_ENSURE(completions, "IOEngine requires at least one PDisk completion worker");
         Y_ENSURE(inFlight && bufferSize, "invalid IOEngine PDisk limits");
+        Y_ENSURE(!(Flags & TDeviceMode::UseSpdk), "IOEngine does not support SPDK devices: " << Path);
+        Y_ENSURE(bool(SectorMap) == bool(MapEngine),
+            "SectorMap devices require the SectorMap IOEngine, and fd devices require an fd IOEngine: " << Path);
     }
 
     ~TEngineDeviceState() {
@@ -185,33 +190,27 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
         HPCyclesNs(1);
         const auto error = TDeviceMode::Validate(Flags);
         Y_ENSURE(!error, error);
-#if defined(__linux__)
-        File = TFileHandle(Path, OpenExisting | RdWr | DirectAligned | ::Sync);
-        if (!File.IsOpen()) {
-            LastErrno = errno;
-            Warning = "IOEngine could not open device";
-            return;
-        }
-        if (Flags & TDeviceMode::LockFile) {
-            for (unsigned attempt = 0; attempt < 5; ++attempt) {
-                if (File.Flock(LOCK_EX | LOCK_NB) == 0) {
-                    Locked = true;
-                    break;
-                }
-                LastErrno = errno;
-                if (errno != EWOULDBLOCK || attempt == 4) {
-                    Warning = "IOEngine could not lock device";
+        if (SectorMap) {
+            if (Flags & TDeviceMode::LockFile) {
+                Locked = SectorMap->Lock();
+                if (!Locked) {
+                    LastErrno = EWOULDBLOCK;
+                    Warning = "IOEngine could not lock SectorMap";
                     return;
                 }
-                Sleep(TDuration::Seconds(1));
             }
+        } else if (!OpenFile()) {
+            return;
         }
+
         try {
-            Context = Engine->CreateIOContext(static_cast<FHANDLE>(File), {
+            const TIOContextConfig config{
                 .MaxInFlight = InFlight,
                 .MaxInFlightBytes = BytesFlight ? 2 * BufferSize : 0,
                 .MaxPending = Capacity,
-            });
+            };
+            Context = MapEngine ? MapEngine->CreateSectorMapContext(SectorMap, config)
+                : CreateFileContext(config);
             for (std::size_t i = 0; i < CompletionCount; ++i) {
                 auto worker = std::make_unique<TCompletionWorker>(*this, i);
                 Workers.push_back(std::move(worker));
@@ -223,9 +222,44 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
             LastErrno = ENODEV;
             Warning = TStringBuilder() << "IOEngine initialization failed: " << exception.what();
         }
+    }
+
+    bool OpenFile() {
+#if defined(__linux__)
+        File = TFileHandle(Path, OpenExisting | RdWr | DirectAligned | ::Sync);
+        if (!File.IsOpen()) {
+            LastErrno = errno;
+            Warning = "IOEngine could not open device";
+            return false;
+        }
+        if (Flags & TDeviceMode::LockFile) {
+            for (unsigned attempt = 0; attempt < 5; ++attempt) {
+                if (File.Flock(LOCK_EX | LOCK_NB) == 0) {
+                    Locked = true;
+                    break;
+                }
+                LastErrno = errno;
+                if (errno != EWOULDBLOCK || attempt == 4) {
+                    Warning = "IOEngine could not lock device";
+                    return false;
+                }
+                Sleep(TDuration::Seconds(1));
+            }
+        }
+        return true;
 #else
         LastErrno = ENOSYS;
-        Warning = "IOEngine-backed PDisk requires Linux";
+        Warning = "fd IOEngine-backed PDisk requires Linux";
+        return false;
+#endif
+    }
+
+    std::shared_ptr<IIOContext> CreateFileContext(const TIOContextConfig& config) {
+#if defined(__linux__)
+        return Engine->CreateIOContext(static_cast<FHANDLE>(File), config);
+#else
+        Y_UNUSED(config);
+        Y_ABORT("fd IOEngine-backed PDisk requires Linux");
 #endif
     }
 
@@ -629,7 +663,11 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
         {
             std::lock_guard guard(FileMutex);
             if (Locked) {
-                File.Flock(LOCK_UN);
+                if (SectorMap) {
+                    SectorMap->Unlock();
+                } else {
+                    File.Flock(LOCK_UN);
+                }
                 Locked = false;
             }
             if (File.IsOpen()) {
@@ -647,11 +685,13 @@ struct TEngineDeviceState : public std::enable_shared_from_this<TEngineDeviceSta
     const std::size_t InFlight;
     const TDeviceMode::TFlags Flags;
     const ui32 CompletionCount;
+    const TIntrusivePtr<TSectorMap> SectorMap;
     const ui64 BufferSize;
     const bool ReadOnly;
     const bool BytesFlight;
     const std::optional<TCpuMask> Affinity;
     const std::shared_ptr<IIOEngine> Engine;
+    ISectorMapIOEngine* const MapEngine;
     const std::size_t Capacity;
     std::shared_ptr<TPDiskCtx> PCtx;
     std::shared_ptr<IIOContext> Context;
@@ -768,11 +808,11 @@ private:
 IBlockDevice* CreateIOEngineBlockDevice(const TString& path, TPDiskMon& mon,
         ui64 reorderingCycles, ui64 seekCostNs, ui64 deviceInFlight,
         TDeviceMode::TFlags flags, ui32 maxQueuedCompletionActions, ui32 completionThreadsCount,
-        ui64 bufferSize, bool readOnly, bool useBytesFlightControl,
+        TIntrusivePtr<TSectorMap> sectorMap, ui64 bufferSize, bool readOnly, bool useBytesFlightControl,
         std::optional<TCpuMask> threadAffinity, std::shared_ptr<IIOEngine> engine) {
     return new TEngineBlockDevice(std::make_shared<TEngineDeviceState>(path, mon,
         reorderingCycles, seekCostNs, deviceInFlight, flags, maxQueuedCompletionActions,
-        completionThreadsCount, bufferSize, readOnly, useBytesFlightControl,
+        completionThreadsCount, std::move(sectorMap), bufferSize, readOnly, useBytesFlightControl,
         std::move(threadAffinity), std::move(engine)));
 }
 

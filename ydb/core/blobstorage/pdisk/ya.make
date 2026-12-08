@@ -36,6 +36,7 @@ PEERDIR(
     ydb/core/util
     ydb/library/pdisk_io
     ydb/library/pdisk_io/io_engine
+    ydb/library/pdisk_io/io_engine/sector_map
     ydb/library/schlab
     ydb/library/schlab/mon
     ydb/library/schlab/schine

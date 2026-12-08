@@ -444,11 +444,12 @@ public:
             {"marker", "BSP01"});
 
         // Is used to pass parameters into formatting thread, because TThread can pass only void*
-        using TCookieType = std::tuple<TIntrusivePtr<TPDiskConfig>, NPDisk::TKey, TActorSystem*, TActorId, std::optional<TRcBuf>>;
+        using TCookieType = std::tuple<TIntrusivePtr<TPDiskConfig>, NPDisk::TKey, TActorSystem*, TActorId,
+            std::optional<TRcBuf>, std::shared_ptr<IIOEngine>>;
         FormattingThread.Reset(new TPDiskFunctionThread(
                 [] (void *cookie) -> void* {
                     auto params = static_cast<TCookieType*>(cookie);
-                    auto [cfg, mainKey, actorSystem, pDiskActor, metadata] = std::move(*params);
+                     auto [cfg, mainKey, actorSystem, pDiskActor, metadata, ioEngine] = std::move(*params);
                     delete params;
 
                     if (cfg->ReadOnly) {
@@ -470,7 +471,8 @@ public:
                     try {
                         TFormatOptions options;
                         options.TrimEntireDevice = cfg->FeatureFlags.GetTrimEntireDeviceOnStartup();
-                        options.SectorMap = cfg->SectorMap;
+                         options.SectorMap = cfg->SectorMap;
+                         options.IOEngine = std::move(ioEngine);
                         options.EnableSmallDiskOptimization = cfg->FeatureFlags.GetEnableSmallDiskOptimization();
                         options.Metadata = metadata;
                         options.PlainDataChunks = cfg->PlainDataChunks;
@@ -502,7 +504,8 @@ public:
                     }
                     return nullptr;
                 },
-                new TCookieType(Cfg, MainKey.Keys.back(), TlsActivationContext->ActorSystem(), SelfId(), std::move(ev->Get()->Metadata)),
+                 new TCookieType(Cfg, MainKey.Keys.back(), TlsActivationContext->ActorSystem(), SelfId(),
+                     std::move(ev->Get()->Metadata), IOEngine),
                 Cfg->BlobStorageExecutorPoolAffinity));
 
         FormattingThread->Start();
@@ -518,15 +521,13 @@ public:
             {"marker", "BSP01"});
 
         // Is used to pass parameters into formatting thread, because TThread can pass only void*
-        using TCookieType = std::tuple<TDiskFormat, NPDisk::TKey, TIntrusivePtr<TPDiskConfig>, std::shared_ptr<TPDiskCtx>>;
+        using TCookieType = std::tuple<TDiskFormat, NPDisk::TKey, TIntrusivePtr<TPDiskConfig>,
+            std::shared_ptr<TPDiskCtx>, std::shared_ptr<IIOEngine>>;
         FormattingThread.Reset(new TPDiskFunctionThread(
             [] (void *cookie) -> void* {
                 std::unique_ptr<TCookieType> params(static_cast<TCookieType*>(cookie));
-                TDiskFormat format = std::get<0>(*params);
-                NPDisk::TKey mainKey = std::get<1>(*params);
-                TIntrusivePtr<TPDiskConfig> cfg = std::get<2>(*params);
+                auto [format, mainKey, cfg, pCtx, ioEngine] = std::move(*params);
                 const TIntrusivePtr<::NMonitoring::TDynamicCounters> counters(new ::NMonitoring::TDynamicCounters);
-                std::shared_ptr<TPDiskCtx> pCtx = std::get<3>(*params);
 
                 if (cfg->ReadOnly) {
                     TString readOnlyError = "PDisk is in read-only mode";
@@ -537,7 +538,7 @@ public:
                     return nullptr;
                 }
 
-                THolder<NPDisk::TPDisk> pDisk(new NPDisk::TPDisk(pCtx, cfg, counters));
+                THolder<NPDisk::TPDisk> pDisk(new NPDisk::TPDisk(pCtx, cfg, counters, std::move(ioEngine)));
 
                 pDisk->Initialize();
 
@@ -556,7 +557,7 @@ public:
                 }
                 return nullptr;
             },
-            new TCookieType(format, newMainKey, PDisk->Cfg, PCtx),
+            new TCookieType(format, newMainKey, PDisk->Cfg, PCtx, IOEngine),
             PDisk->Cfg->BlobStorageExecutorPoolAffinity
         ));
         FormattingThread->Start();

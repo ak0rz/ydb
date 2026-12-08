@@ -1591,11 +1591,10 @@ IBlockDevice* CreateRealBlockDevice(const TString &path, TPDiskMon &mon, ui64 re
         std::optional<TCpuMask> threadAffinity, std::shared_ptr<IIOEngine> ioEngine) {
     THolder<IBlockDevice> device;
     if (ioEngine) {
-        Y_ENSURE(!sectorMap && !(flags & TDeviceMode::UseSpdk),
-            "IOEngine does not support SectorMap or SPDK devices");
         device.Reset(CreateIOEngineBlockDevice(path, mon, reorderingCycles, seekCostNs,
             deviceInFlight, flags, maxQueuedCompletionActions, completionThreadsCount,
-            pDiskBufferSize, readOnly, useBytesFlightControl, std::move(threadAffinity), std::move(ioEngine)));
+            std::move(sectorMap), pDiskBufferSize, readOnly, useBytesFlightControl,
+            std::move(threadAffinity), std::move(ioEngine)));
     } else {
         device.Reset(new TRealBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
             maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, readOnly,
