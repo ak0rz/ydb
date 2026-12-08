@@ -13,15 +13,45 @@ for those layers.
 | --- | --- |
 | [aio.h](aio.h), [aio.cpp](aio.cpp) | Asynchronous I/O interfaces and backend factory |
 | [aio_linux.cpp](aio_linux.cpp), [aio_mtp.cpp](aio_mtp.cpp) | Linux native AIO and the platform fallback backend |
-| [aio_map.cpp](aio_map.cpp), [sector_map.h](sector_map.h) | In-memory sector-map I/O used by emulation/tests |
+| [aio_map.cpp](aio_map.cpp), [sector_map.h](sector_map.h) | Legacy map I/O and the in-memory device shared with the standalone SectorMap engine |
 | [uring_router.h](uring_router.h), [uring_router.cpp](uring_router.cpp) | One io_uring and its dedicated I/O thread |
 | [uring_router_client.h](uring_router_client.h) | Submit-only interface and shared router configuration |
 | [uring_router_backend.h](uring_router_backend.h) | Backend seam used to isolate liburing calls in tests |
 | [uring_operation.h](uring_operation.h), [uring_operation.cpp](uring_operation.cpp) | Operation lifetime, scalar/scatter-gather buffers, result and retry cursor |
+| [io_engine/](io_engine/README.md) | Standalone, opt-in shared libaio, io_uring and SectorMap engines with caller-scoped admission, completion barriers and lifetime |
 | [buffers.h](buffers.h), [buffer_pool.h](buffer_pool.h) | Aligned buffers and pooling |
 | [file_params.h](file_params.h), [drivedata.h](drivedata.h), [device_type.h](device_type.h) | File/device geometry and drive information |
 | [device_io_sample.h](device_io_sample.h) | Timing sample exchanged with device estimation |
 | [ya.make](ya.make) | Platform selection; io_uring implementation is built on Linux |
+
+## Opt-in shared IOEngine
+
+The separately buildable [IOEngine implementations](io_engine/README.md) expose
+runtime-agnostic standard C++ contracts. Link `io_engine/libaio` or
+`io_engine/uring` for fd I/O, or `io_engine/sector_map` for in-memory devices
+without either native transport dependency. Each has its own config and factory
+header.
+
+Production [node configuration](io_engine/README.md#node-configuration) keeps
+`LEGACY` as the default. `TPDiskConfig.IoBackend` overrides the node default,
+including explicit `LEGACY` to opt out, and `PDiskConfigOverlay` takes precedence
+where applied. A configured subsystem lazily shares one engine per selected
+backend with settings fixed at node startup. A requested restart with a fresh
+PDisk config reselects from that same pool; without one it retains its selection.
+A non-null engine injected via `CreatePDisk` or `CreatePDiskSubsystem` takes
+precedence and is retained across restart, subject to device compatibility.
+Configuration and setup errors do not fall back to another backend.
+
+Each opted-in PDisk incarnation gets one opaque IOContext, not a kernel context
+or I/O thread. Native engines use shared workers; the SectorMap engine dispatches
+untimed data I/O inline and shares a fixed pool for simulated delays.
+Completion/decryption workers remain per PDisk. PDisk shutdown retires its
+context before releasing the device, without stopping the shared engine. The
+legacy `IAsyncIoContext` interface is unchanged, and DDisk's direct `TUringRouter`
+below is separate and not migrated.
+See the [engine contract](io_engine/README.md) for ownership, limits and supported
+configurations, and [design](io_engine/DESIGN.md) for implementation decisions,
+validation status and the future EncryptionEngine plan.
 
 ## Legacy backend completion
 
@@ -201,6 +231,9 @@ must preserve sender/cookie, payload ownership and final completion on both path
 
 The library target is `ydb/library/pdisk_io`; its unit-test target is
 `ydb/library/pdisk_io/ut`. Follow repository/personal build rules for invocation.
+The standalone engine test targets are `ydb/library/pdisk_io/io_engine/ut`
+(native engines) and `ydb/library/pdisk_io/io_engine/sector_map/ut` (SectorMap).
+See their [coverage notes](io_engine/README.md#tests).
 [aio_completion_ut.cpp](ut/aio_completion_ut.cpp) covers completion byte counts
 and scripted partial-write/error sequences on all platforms. Native tests cover
 libaio short and EOF reads on Linux, and delivery of a closed-handle write error
