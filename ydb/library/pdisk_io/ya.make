@@ -68,4 +68,5 @@ END()
 
 RECURSE_FOR_TESTS(
     ut
+    io_engine/ut
 )
