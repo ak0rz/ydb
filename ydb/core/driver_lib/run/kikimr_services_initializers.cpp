@@ -1267,7 +1267,8 @@ TBSNodeWardenInitializer::TBSNodeWardenInitializer(const TKikimrRunConfig& runCo
 
 void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* setup,
                                                   const NKikimr::TAppData* appData) {
-    setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
+    setup->RegisterSubSystem<IPDiskSubsystem>(
+        CreateConfiguredPDiskSubsystem(Config.GetBlobStorageConfig().GetPDiskIoEngineConfig()));
     TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
     const auto& selfHealConfig = Config.GetCmsConfig().GetSentinelConfig().GetStateStorageSelfHealConfig();
     if (const ui32 timeout = selfHealConfig.GetSelfHealStateRequestTimeout()) {

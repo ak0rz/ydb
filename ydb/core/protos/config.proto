@@ -394,6 +394,8 @@ message TBlobStorageConfig {
 
     // Persistent per-pile allocation rules. At most one rule may match a (pile, pool kind) or static group.
     repeated NKikimrBlobStorage.TStoragePoolPileOverride StoragePoolPileOverrides = 16;
+
+    optional NKikimrBlobStorage.TPDiskIoEngineConfig PDiskIoEngineConfig = 17;
 }
 
 message TSelfManagementConfig {

@@ -3,6 +3,7 @@
 #include "blobstorage_pdisk_data.h"
 #include "blobstorage_pdisk_factory.h"
 #include "blobstorage_pdisk_impl.h"
+#include "blobstorage_pdisk_io_engines.h"
 #include "blobstorage_pdisk_mon.h"
 #include "blobstorage_pdisk_requestimpl.h"
 #include "blobstorage_pdisk_state.h"
@@ -45,15 +46,8 @@ void CreatePDiskActor(TExecutorThread& executorThread,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
         const TIntrusivePtr<TPDiskConfig> &cfg,
         const NPDisk::TMainKey &mainKey,
-        ui32 pDiskID, ui32 poolId, ui32 nodeId, std::shared_ptr<IIOEngine> ioEngine) {
-    TActorId actorId = executorThread.RegisterActor(CreatePDisk(cfg, mainKey, cfg->MetadataOnly
-        ? MakeIntrusive<NMonitoring::TDynamicCounters>() : counters, std::move(ioEngine)),
-        TMailboxType::ReadAsFilled, poolId);
-
-    TActorId pDiskServiceId = MakeBlobStoragePDiskID(nodeId, pDiskID);
-
-    executorThread.ActorSystem->RegisterLocalService(pDiskServiceId, actorId);
-}
+        ui32 pDiskID, ui32 poolId, ui32 nodeId, std::shared_ptr<IIOEngine> ioEngine,
+        std::shared_ptr<TPDiskIOEngines> configuredEngines);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // PDisk Actor
@@ -73,6 +67,7 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
     TList<TInitQueueItem> InitQueue;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> PDiskCounters;
     const std::shared_ptr<IIOEngine> IOEngine;
+    const std::shared_ptr<TPDiskIOEngines> ConfiguredIOEngines;
     TIntrusivePtr<TPDisk> PDisk;
     bool IsMagicAlreadyChecked = false;
 
@@ -204,13 +199,14 @@ public:
 
     TPDiskActor(const TIntrusivePtr<TPDiskConfig>& cfg, const NPDisk::TMainKey& mainKey,
             const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
-            std::shared_ptr<IIOEngine> ioEngine)
+            std::shared_ptr<IIOEngine> ioEngine, std::shared_ptr<TPDiskIOEngines> configuredEngines = {})
         : Cfg(cfg)
         , MainKey(mainKey)
         , PDiskCounters(GetServiceCounters(counters, "pdisks")
                 ->GetSubgroup("pdisk", Sprintf("%09" PRIu32, (ui32)cfg->PDiskId))
                 ->GetSubgroup("media", to_lower(cfg->PDiskCategory.TypeStrShort())))
         , IOEngine(std::move(ioEngine))
+        , ConfiguredIOEngines(std::move(configuredEngines))
     {
         Y_VERIFY(MainKey.IsInitialized);
     }
@@ -1373,11 +1369,34 @@ public:
             return;
         }
 
+        auto ioEngine = IOEngine;
+        auto& newCfg = ev->Get()->Config;
+        bool invalidEngine = false;
+        if (restartAllowed && newCfg) {
+            try {
+                if (ConfiguredIOEngines) {
+                    ioEngine = ConfiguredIOEngines->Select(*newCfg);
+                }
+                ValidatePDiskIOEngine(*newCfg, ioEngine);
+            } catch (const std::exception& error) {
+                restartAllowed = false;
+                invalidEngine = true;
+                ev->Get()->Details = error.what();
+                YDB_LOG_P_LOG(PRI_ERROR, "Cannot restart PDisk with the requested I/O backend",
+                    {"marker", "BSP01"},
+                    {"details", ev->Get()->Details});
+            }
+        }
+
         if (PendingRestartResponse) {
             PendingRestartResponse(restartAllowed, ev->Get()->Details);
             PendingRestartResponse = {};
         }
 
+        if (invalidEngine) {
+            Send(ev->Sender, new TEvBlobStorage::TEvNotifyWardenPDiskRestarted(
+                PCtx->PDiskId, NKikimrProto::EReplyStatus::ERROR));
+        }
         if (restartAllowed) {
             NPDisk::TMainKey newMainKey = ev->Get()->MainKey;
 
@@ -1395,8 +1414,6 @@ public:
 
             TIntrusivePtr<TPDiskConfig> actorCfg = std::move(Cfg);
 
-            auto& newCfg = ev->Get()->Config;
-
             if (newCfg) {
                 Y_VERIFY_S(newCfg->PDiskId == pdiskId,
                         "New config's PDiskId# " << newCfg->PDiskId << " is not equal to real PDiskId# " << pdiskId);
@@ -1410,11 +1427,11 @@ public:
 
             TExecutorThread& executorThread = actorCtx.ExecutorThread;
 
-            auto ioEngine = IOEngine;
+            auto configuredEngines = ConfiguredIOEngines;
             PassAway();
 
             CreatePDiskActor(executorThread, counters, actorCfg, newMainKey, pdiskId, poolId, nodeId,
-                std::move(ioEngine));
+                std::move(ioEngine), std::move(configuredEngines));
 
             Send(ev->Sender, new TEvBlobStorage::TEvNotifyWardenPDiskRestarted(pdiskId));
         }
@@ -1724,6 +1741,18 @@ public:
     )
 };
 
+void CreatePDiskActor(TExecutorThread& executorThread,
+        const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+        const TIntrusivePtr<TPDiskConfig>& cfg, const TMainKey& mainKey,
+        ui32 pdiskId, ui32 poolId, ui32 nodeId, std::shared_ptr<IIOEngine> ioEngine,
+        std::shared_ptr<TPDiskIOEngines> configuredEngines) {
+    ValidatePDiskIOEngine(*cfg, ioEngine);
+    const TActorId actorId = executorThread.RegisterActor(new TPDiskActor(cfg, mainKey,
+        cfg->MetadataOnly ? MakeIntrusive<NMonitoring::TDynamicCounters>() : counters,
+        std::move(ioEngine), std::move(configuredEngines)), TMailboxType::ReadAsFilled, poolId);
+    executorThread.ActorSystem->RegisterLocalService(MakeBlobStoragePDiskID(nodeId, pdiskId), actorId);
+}
+
 } // NPDisk
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1732,29 +1761,39 @@ public:
 IActor* CreatePDisk(const TIntrusivePtr<TPDiskConfig> &cfg, const NPDisk::TMainKey &mainKey,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
         std::shared_ptr<NPDisk::IIOEngine> ioEngine) {
+    NPDisk::ValidatePDiskIOEngine(*cfg, ioEngine);
     return new NPDisk::TPDiskActor(cfg, mainKey, counters, std::move(ioEngine));
 }
 
 namespace {
     class TPDiskSubsystem final : public IPDiskSubsystem {
     public:
-        explicit TPDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine)
+        TPDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine,
+                std::shared_ptr<NPDisk::TPDiskIOEngines> configuredEngines)
             : IOEngine(std::move(ioEngine))
+            , ConfiguredIOEngines(std::move(configuredEngines))
         {}
 
         void Start(const TActorContext& ctx, ui32 pdiskId, const TIntrusivePtr<TPDiskConfig>& config,
                 const NPDisk::TMainKey& mainKey, ui32 poolId, ui32 nodeId) override {
             CreatePDiskActor(ctx.ExecutorThread, AppData(ctx)->Counters, config, mainKey, pdiskId, poolId, nodeId,
-                IOEngine);
+                ConfiguredIOEngines ? ConfiguredIOEngines->Select(*config) : IOEngine, ConfiguredIOEngines);
         }
 
     private:
         const std::shared_ptr<NPDisk::IIOEngine> IOEngine;
+        const std::shared_ptr<NPDisk::TPDiskIOEngines> ConfiguredIOEngines;
     };
 }
 
 std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine) {
-    return std::make_unique<TPDiskSubsystem>(std::move(ioEngine));
+    return ioEngine ? std::make_unique<TPDiskSubsystem>(std::move(ioEngine), nullptr)
+        : CreateConfiguredPDiskSubsystem({});
+}
+
+std::unique_ptr<IPDiskSubsystem> CreateConfiguredPDiskSubsystem(
+        const NKikimrBlobStorage::TPDiskIoEngineConfig& config) {
+    return std::make_unique<TPDiskSubsystem>(nullptr, std::make_shared<NPDisk::TPDiskIOEngines>(config));
 }
 
 

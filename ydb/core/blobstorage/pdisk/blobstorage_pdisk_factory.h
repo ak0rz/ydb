@@ -16,5 +16,7 @@ class IIOEngine;
 }
 
 std::unique_ptr<IPDiskSubsystem> CreatePDiskSubsystem(std::shared_ptr<NPDisk::IIOEngine> ioEngine = {});
+std::unique_ptr<IPDiskSubsystem> CreateConfiguredPDiskSubsystem(
+    const NKikimrBlobStorage::TPDiskIoEngineConfig& config);
 
 } // NKikimr

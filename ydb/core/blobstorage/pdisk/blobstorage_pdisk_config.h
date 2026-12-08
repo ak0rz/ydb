@@ -109,6 +109,7 @@ struct TPDiskConfig : public TThrRefBase {
 
     ui64 StartOwnerRound = 1ull;  // set only by warden
     TIntrusivePtr<NPDisk::TSectorMap> SectorMap; // set only by warden
+    std::optional<NKikimrBlobStorage::TPDiskConfig::EIoBackend> IoBackend;
 
     // EnablePDiskDataEncryption feature flag is not the same as the DISABLE_PDISK_ENCRYPTION macro:
     // unlike the macro, it does not disable metadata encryption.
@@ -323,6 +324,9 @@ struct TPDiskConfig : public TThrRefBase {
         }
         str << " StartOwnerRound# " << StartOwnerRound << x;
         str << " SectorMap# " << (SectorMap ? "true" : "false") << x;
+        if (IoBackend) {
+            str << " IoBackend# " << NKikimrBlobStorage::TPDiskConfig::EIoBackend_Name(*IoBackend) << x;
+        }
         str << " EnableSectorEncryption # " << FeatureFlags.GetEnablePDiskDataEncryption() << x;
 
         str << " ChunkSize# " << ChunkSize << x;
@@ -384,6 +388,9 @@ struct TPDiskConfig : public TThrRefBase {
             return;
         }
 
+        if (cfg->HasIoBackend()) {
+            IoBackend = cfg->GetIoBackend();
+        }
         if (cfg->HasChunkSize()) {
             ChunkSize = cfg->GetChunkSize();
         }

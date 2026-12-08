@@ -111,4 +111,37 @@ message TPDiskConfig {
     // Takes effect only when the disk is formatted; the resulting size is persisted in the format
     // record, so changing or removing this option later has no effect on an already formatted disk.
     optional uint32 PhysicalChunkSize = 2013;
+
+    enum EIoBackend {
+        LEGACY = 0;
+        LIBAIO = 1;
+        IO_URING = 2;
+        SECTOR_MAP = 3;
+    };
+
+    // Unset inherits the node default. Explicit LEGACY opts out of a shared engine.
+    optional EIoBackend IoBackend = 2014;
+};
+
+// One engine of each selected backend per PDisk subsystem. These settings are
+// read at node startup; queue depths and worker counts are not per disk.
+message TPDiskIoEngineConfig {
+    message TNative {
+        optional uint32 Workers = 1;
+        optional uint32 QueueDepth = 2;
+        optional uint32 BatchSize = 3;
+        // Blocking-discard workers (fallback only for io_uring); zero disables the pool.
+        optional uint32 DiscardWorkers = 4;
+    }
+
+    message TSectorMap {
+        // Zero requires no simulated data I/O delays and SimulateTrimDelay=false.
+        optional uint32 DelayWorkers = 1;
+        optional bool SimulateTrimDelay = 2;
+    }
+
+    optional TPDiskConfig.EIoBackend DefaultBackend = 1 [default = LEGACY];
+    optional TNative Libaio = 2;
+    optional TNative IoUring = 3;
+    optional TSectorMap SectorMap = 4;
 };

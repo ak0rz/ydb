@@ -36,7 +36,9 @@ PEERDIR(
     ydb/core/util
     ydb/library/pdisk_io
     ydb/library/pdisk_io/io_engine
+    ydb/library/pdisk_io/io_engine/libaio
     ydb/library/pdisk_io/io_engine/sector_map
+    ydb/library/pdisk_io/io_engine/uring
     ydb/library/schlab
     ydb/library/schlab/mon
     ydb/library/schlab/schine
@@ -98,6 +100,7 @@ JOIN_SRCS(
 # sources, it would pull in all of the PDisk, with the compatibility info that only binaries define
 # (ydb/apps/version), and those tests would not link.
 SRCS(
+    blobstorage_pdisk_io_engines.cpp
     blobstorage_pdisk_params.cpp
     # Used by VDisk writers and readers to build and check sectors themselves; standalone like the params.
     blobstorage_pdisk_format_context.cpp
