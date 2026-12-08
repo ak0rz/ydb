@@ -59,25 +59,25 @@ public:
     // Accepted transfers both completion objects; either callback may race with
     // the return. Busy/Closed transfer neither and deliver no callbacks.
     // afterPrior, when supplied, waits for the read/write prefix ending at this
-    // request, without delaying later native submissions. Not valid for discard.
+    // request, without delaying later I/O dispatch. Not valid for discard.
     // Buffers must remain valid through completion, including queued cancellation.
     virtual EIOAdmission Submit(const TIORequest& request, IIOCompletion* completion,
         IIOCompletion* afterPrior = nullptr) = 0;
 
     // Snapshot this context's accepted read/write prefix. Not fsync; excludes
-    // discard and requests issued through other contexts, even on the same fd.
+    // discard and requests issued through other contexts on the same device.
     virtual EIOAdmission Barrier(IIOCompletion* completion) = 0;
 
     // At most one waiter per context. Called outside locks when there is space
     // or admission closes. May run immediately on the calling thread.
-    // Must not block/wait for close or stop. Notifications registered before
+    // Must not throw, block or wait for close/stop. Notifications registered before
     // closure are retired by CloseAsync; calls after closure are caller-thread
     // hints and cannot extend an already completed close.
     virtual void NotifyWhenReady(std::function<void()> callback,
         std::size_t requiredSlots = 1) = 0;
 
-    // Idempotently closes admission, cancels queued work, and waits for native
-    // operations AND callbacks on all workers, including discard. Never wait
+    // Idempotently closes admission, cancels queued work, and waits for running
+    // operations AND callbacks, including discard. Never wait
     // for this future from an engine callback. Retained closed contexts are safe.
     virtual std::shared_future<void> CloseAsync() = 0;
 };
@@ -96,7 +96,8 @@ class IIOEngine {
 public:
     virtual ~IIOEngine() = default;
 
-    // The caller owns fd and must keep it open until CloseAsync has completed.
+    // For fd-backed engines, the caller owns fd and must keep it open until
+    // CloseAsync has completed. Other engines can expose a typed binding instead.
     // No file opening, locking, actor-system or PDisk dependency is introduced.
     // The context's concrete type, state tracking and execution model belong to
     // the engine implementation; callers rely only on the IIOContext contract.
