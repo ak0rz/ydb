@@ -1,4 +1,5 @@
 #include "blobstorage_pdisk_blockdevice.h"
+#include "blobstorage_pdisk_blockdevice_engine.h"
 #include <ydb/library/pdisk_io/buffers.h>
 #include "blobstorage_pdisk_completion_impl.h"
 #include "blobstorage_pdisk_impl.h"
@@ -1587,19 +1588,28 @@ IBlockDevice* CreateRealBlockDevice(const TString &path, TPDiskMon &mon, ui64 re
         ui64 seekCostNs, ui64 deviceInFlight, TDeviceMode::TFlags flags, ui32 maxQueuedCompletionActions,
         ui32 completionThreadsCount, TIntrusivePtr<TSectorMap> sectorMap, ui64 pDiskBufferSize,
         TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
-        std::optional<TCpuMask> threadAffinity) {
-    THolder<IBlockDevice> device(new TRealBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
-        maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, readOnly,
-        useBytesFlightControl, std::move(threadAffinity)));
+        std::optional<TCpuMask> threadAffinity, std::shared_ptr<IIOEngine> ioEngine) {
+    THolder<IBlockDevice> device;
+    if (ioEngine) {
+        Y_ENSURE(!sectorMap && !(flags & TDeviceMode::UseSpdk),
+            "IOEngine does not support SectorMap or SPDK devices");
+        device.Reset(CreateIOEngineBlockDevice(path, mon, reorderingCycles, seekCostNs,
+            deviceInFlight, flags, maxQueuedCompletionActions, completionThreadsCount,
+            pDiskBufferSize, readOnly, useBytesFlightControl, std::move(threadAffinity), std::move(ioEngine)));
+    } else {
+        device.Reset(new TRealBlockDevice(path, mon, reorderingCycles, seekCostNs, deviceInFlight, flags,
+            maxQueuedCompletionActions, completionThreadsCount, sectorMap, pDiskBufferSize, readOnly,
+            useBytesFlightControl, std::move(threadAffinity)));
+    }
     return new TCachedBlockDevice(std::move(device), mon, pdisk);
 }
 
 IBlockDevice* CreateRealBlockDeviceWithDefaults(const TString &path, TPDiskMon &mon, TDeviceMode::TFlags flags,
         TIntrusivePtr<TSectorMap> sectorMap, TActorSystem *actorSystem,
         TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
-        std::optional<TCpuMask> threadAffinity) {
+        std::optional<TCpuMask> threadAffinity, std::shared_ptr<IIOEngine> ioEngine) {
     IBlockDevice *device = CreateRealBlockDevice(path, mon, 0, 0, 4, flags, 8, 1, sectorMap, 512ull << 10,
-            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity));
+            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity), std::move(ioEngine));
     device->Initialize(std::make_shared<TPDiskCtx>(actorSystem));
     return device;
 }

@@ -14,6 +14,7 @@
 #include <ydb/library/actors/util/cpumask.h>
 
 #include <optional>
+#include <memory>
 
 #include <util/system/file.h>
 
@@ -24,6 +25,7 @@ struct TPDiskMon;
 namespace NPDisk {
 
 struct TPDiskCtx;
+class IIOEngine;
 
 ////////////////////////////////////////////////////////////////////////////
 // IBlockDevice - PDisk Hardware abstraction layer
@@ -78,11 +80,13 @@ IBlockDevice* CreateRealBlockDevice(const TString &path, TPDiskMon &mon,
         ui32 maxQueuedCompletionActions, ui32 completionThreadsCount, TIntrusivePtr<TSectorMap> sectorMap,
         ui64 pDiskBufferSize = 512ull << 10,
         TPDisk * const pdisk = nullptr, bool readOnly = false, bool useBytesFlightControl = false,
-        std::optional<TCpuMask> threadAffinity = std::nullopt);
+        std::optional<TCpuMask> threadAffinity = std::nullopt,
+        std::shared_ptr<IIOEngine> ioEngine = {});
 IBlockDevice* CreateRealBlockDeviceWithDefaults(const TString &path, TPDiskMon &mon, TDeviceMode::TFlags flags,
         TIntrusivePtr<TSectorMap> sectorMap, TActorSystem *actorSystem, TPDisk * const pdisk = nullptr,
         bool readOnly = false, bool useBytesFlightControl = false,
-        std::optional<TCpuMask> threadAffinity = std::nullopt);
+        std::optional<TCpuMask> threadAffinity = std::nullopt,
+        std::shared_ptr<IIOEngine> ioEngine = {});
 
 } // NPDisk
 } // NKikimr

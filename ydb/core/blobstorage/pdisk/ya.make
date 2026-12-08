@@ -35,6 +35,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/util
     ydb/library/pdisk_io
+    ydb/library/pdisk_io/io_engine
     ydb/library/schlab
     ydb/library/schlab/mon
     ydb/library/schlab/schine
@@ -50,6 +51,7 @@ JOIN_SRCS(
     all_pdisk_impl_1.cpp
     blobstorage_pdisk_actor.cpp
     blobstorage_pdisk_blockdevice_async.cpp
+    blobstorage_pdisk_blockdevice_engine.cpp
     blobstorage_pdisk_impl_metadata.cpp
     blobstorage_pdisk_completion_impl.cpp
 )
