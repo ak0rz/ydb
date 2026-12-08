@@ -44,6 +44,7 @@ public:
         bool UseRdmaAllocator = false;
         bool EnablePDiskSpaceColorOverride = false;
         bool EnableTightPDiskSpaceColors = false;
+        std::shared_ptr<NPDisk::IIOEngine> IOEngine;
     };
 
 private:
@@ -188,7 +189,7 @@ public:
             PDiskActor = Runtime->Register(CreatePDiskMockActor(state));
         } else {
             auto mainCounters = TIntrusivePtr<::NMonitoring::TDynamicCounters>(new ::NMonitoring::TDynamicCounters());
-            IActor* pDiskActor = CreatePDisk(cfg.Get(), MainKey, mainCounters);
+            IActor* pDiskActor = CreatePDisk(cfg.Get(), MainKey, mainCounters, Settings.IOEngine);
             PDiskActor = Runtime->Register(pDiskActor);
         }
     }

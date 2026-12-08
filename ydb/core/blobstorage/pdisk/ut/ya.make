@@ -16,6 +16,8 @@ PEERDIR(
     library/cpp/svnversion
     ydb/core/blobstorage/lwtrace_probes
     ydb/core/testlib/actors
+    ydb/library/pdisk_io/io_engine/libaio
+    ydb/library/pdisk_io/io_engine/uring
 )
 
 IF (YDB_ENABLE_PDISK_SHRED)
@@ -32,6 +34,7 @@ ENDIF()
 
 SRCS(
     blobstorage_pdisk_blockdevice_ut.cpp
+    blobstorage_pdisk_io_engine_ut.cpp
     blobstorage_pdisk_compaction_arbiter_ut.cpp
     blobstorage_pdisk_crypto_ut.cpp
     blobstorage_pdisk_device_overestimation_ut.cpp
