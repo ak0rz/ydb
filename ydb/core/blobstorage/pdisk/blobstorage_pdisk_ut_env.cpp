@@ -1,6 +1,33 @@
 #include "blobstorage_pdisk_ut_env.h"
 
 namespace NKikimr {
+
+void TActorTestContext::StartConfiguredPDisk(const TIntrusivePtr<TPDiskConfig>& cfg) {
+    class TStarter final : public TActorBootstrapped<TStarter> {
+        const TIntrusivePtr<TPDiskConfig> Config;
+        const NPDisk::TMainKey Key;
+        const TActorId ReplyTo;
+
+    public:
+        TStarter(const TIntrusivePtr<TPDiskConfig>& config, const NPDisk::TMainKey& key, TActorId replyTo)
+            : Config(config)
+            , Key(key)
+            , ReplyTo(replyTo)
+        {}
+
+        void Bootstrap(const TActorContext& ctx) {
+            auto* subsystem = ctx.ActorSystem()->GetSubSystem<IPDiskSubsystem>();
+            subsystem->Start(ctx, Config->PDiskId, Config, Key, 0, SelfId().NodeId());
+            Send(ReplyTo, new TEvents::TEvWakeup());
+            PassAway();
+        }
+    };
+    UNIT_ASSERT(!Settings.IOEngine);
+    PDiskActor = MakeBlobStoragePDiskID(Runtime->GetNodeId(0), cfg->PDiskId);
+    Runtime->Register(new TStarter(cfg, MainKey, Sender));
+    Runtime->GrabEdgeEvent<TEvents::TEvWakeup>();
+}
+
 void RecreateOwner(TActorTestContext& testCtx, TVDiskIDOwnerRound& vdisk) {
     testCtx.TestResponse<NPDisk::TEvSlayResult>(
             new NPDisk::TEvSlay(vdisk.VDiskID, vdisk.OwnerRound + 1, 0, 0),

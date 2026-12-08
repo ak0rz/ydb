@@ -3,10 +3,12 @@
 #include "blobstorage_pdisk_actorsystem_creator.h"
 #include "blobstorage_pdisk_blockdevice.h"
 #include "blobstorage_pdisk_impl.h"
+#include "blobstorage_pdisk_io_engines.h"
 #include "blobstorage_pdisk_ut_env.h"
 #include "blobstorage_pdisk_ut_helpers.h"
 
 #include <ydb/library/pdisk_io/io_engine/io_engine.h>
+#include <ydb/library/pdisk_io/io_engine/sector_map/sector_map_engine.h>
 #include <ydb/library/pdisk_io/io_engine/ut/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -379,6 +381,189 @@ Y_UNIT_TEST_SUITE(TPDiskSharedIOEngine) {
     }
     Y_UNIT_TEST(UringUnsupportedOptInModesDoNotSilentlyFallBack) {
         RunUnsupportedOptInModesDoNotSilentlyFallBack(true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TPDiskSectorMapIOEngine) {
+    Y_UNIT_TEST(MapLockStaysHeldUntilRunningIOAndCompletionsRetire) {
+        auto engine = CreateSectorMapIOEngine({.DelayWorkers = 1});
+        auto map = MakeIntrusive<TSectorMap>(ui64{1} << 20, NSectorMap::DM_NONE);
+        map->ImitateRandomWait = {TDuration::Zero(), TDuration::Zero()};
+        TActorSystemCreator actors;
+        TPDiskMon mon(MakeIntrusive<NMonitoring::TDynamicCounters>(), 1, nullptr);
+        TPDiskMon mon2(MakeIntrusive<NMonitoring::TDynamicCounters>(), 2, nullptr);
+        auto create = [&](TPDiskMon& counters) {
+            return THolder<IBlockDevice>(CreateRealBlockDevice("unopened-sector-map", counters,
+                0, 0, 4, TDeviceMode::LockFile, 8, 1, map, 4096, nullptr,
+                false, false, std::nullopt, engine));
+        };
+        const auto ctx = std::make_shared<TPDiskCtx>(actors.GetActorSystem(), 1, TActorId{});
+        auto a = create(mon);
+        a->Initialize(ctx);
+        UNIT_ASSERT_C(a->IsGood(), a->DebugInfo());
+        UNIT_ASSERT(!a->DuplicateFd().IsOpen());
+        {
+            auto contested = create(mon2);
+            contested->Initialize(ctx);
+            UNIT_ASSERT(!contested->IsGood());
+            UNIT_ASSERT_VALUES_EQUAL(contested->GetLastErrno(), EWOULDBLOCK);
+        }
+        UNIT_ASSERT(map->IsLocked.load());
+
+        TAlignedData data(4096);
+        TManualEvent entered, release;
+        std::future<void> done;
+        Y_DEFER {
+            release.Signal();
+            if (done.valid()) {
+                done.wait();
+            }
+            a->Stop();
+        };
+        map->SetReadCallback([&] { entered.Signal(); release.WaitI(); });
+        a->PreadAsync(data.Get(), data.Size(), 0, new TCallbackAction([] {}), {}, nullptr);
+        UNIT_ASSERT(entered.WaitT(TDuration::Seconds(10)));
+        done = std::async(std::launch::async, [&] { a->Stop(); });
+        UNIT_ASSERT(done.wait_for(0s) == std::future_status::timeout);
+        UNIT_ASSERT(map->IsLocked.load());
+        release.Signal();
+        done.get();
+        UNIT_ASSERT(!map->IsLocked.load());
+        map->SetReadCallback({});
+        auto replacement = create(mon2);
+        replacement->Initialize(ctx);
+        UNIT_ASSERT_C(replacement->IsGood(), replacement->DebugInfo());
+    }
+
+    Y_UNIT_TEST(ConfiguredMapFormatsAndRestartsWithoutFallingBack) {
+        using TProto = NKikimrBlobStorage::TPDiskConfig;
+        TActorTestContext::TSettings settings;
+        settings.InitiallyZeroed = true;
+        settings.SmallDisk = true;
+        settings.ChunkSize = 1 << 20;
+        settings.DiskSize = ui64{1} << 30;
+        auto& node = settings.ConfiguredIOEngines.emplace();
+        node.SetDefaultBackend(TProto::SECTOR_MAP);
+        node.MutableSectorMap()->SetDelayWorkers(0);
+        node.MutableSectorMap()->SetSimulateTrimDelay(false);
+
+        TActorTestContext disk(settings);
+        TVDiskMock owner(&disk);
+        owner.InitFull();
+        UNIT_ASSERT(disk.GetPDisk()->BlockDevice->DebugInfo().Contains("IOEngine Path"));
+        owner.ReserveChunk();
+        owner.CommitReservedChunks();
+        const auto chunk = *owner.Chunks[EChunkState::COMMITTED].begin();
+        const TString data(64 << 10, 'm');
+        WriteChunk(disk, owner, chunk, data);
+
+        auto invalid = MakeIntrusive<TPDiskConfig>(*disk.GetPDiskConfig());
+        invalid->IoBackend = TProto::LIBAIO;
+        disk.Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(1, disk.MainKey, true, invalid));
+        auto refused = disk.Recv<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>();
+        UNIT_ASSERT_VALUES_EQUAL(refused->Status, NKikimrProto::ERROR);
+        CheckChunk(disk, owner, chunk, data);
+
+        disk.GracefulPDiskRestart();
+        owner.InitFull();
+        UNIT_ASSERT(disk.GetPDisk()->BlockDevice->DebugInfo().Contains("IOEngine Path"));
+        CheckChunk(disk, owner, chunk, data);
+    }
+
+    Y_UNIT_TEST(MapFaultFailsOnlyTheAffectedPDisk) {
+        auto engine = CreateSectorMapIOEngine({.DelayWorkers = 0, .SimulateTrimDelay = false});
+        TActorTestContext::TSettings settings;
+        settings.IOEngine = engine;
+        settings.SmallDisk = true;
+        settings.ChunkSize = 1 << 20;
+        settings.DiskSize = ui64{1} << 30;
+        TActorTestContext a(settings), b(settings);
+        TVDiskMock ownerA(&a), ownerB(&b);
+        ownerA.InitFull();
+        ownerB.InitFull();
+        ownerA.ReserveChunk();
+        ownerB.ReserveChunk();
+        ownerA.CommitReservedChunks();
+        ownerB.CommitReservedChunks();
+        const auto chunkA = *ownerA.Chunks[EChunkState::COMMITTED].begin();
+        const auto chunkB = *ownerB.Chunks[EChunkState::COMMITTED].begin();
+        a.TestCtx.SectorMap->FailureProbabilities.WriteErrorProbability = 1;
+        a.Send(new TEvChunkWrite(ownerA.PDiskParams->Owner, ownerA.PDiskParams->OwnerRound, chunkA, 0,
+            new TEvChunkWrite::TAlignedParts(TString(768 << 10, 'a')), nullptr, false, 0));
+        UNIT_ASSERT(a.Recv<TEvChunkWriteResult>()->Status != NKikimrProto::OK);
+        UNIT_ASSERT(a.TestCtx.SectorMap->EmulatedWriteErrors > 0);
+        const TString data(64 << 10, 'b');
+        WriteChunk(b, ownerB, chunkB, data);
+        CheckChunk(b, ownerB, chunkB, data);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TPDiskConfiguredIOEngine) {
+    using TProto = NKikimrBlobStorage::TPDiskConfig;
+
+    Y_UNIT_TEST(ExplicitPerDiskAndOverlayChoiceWithNodeDefault) {
+        NKikimrBlobStorage::TPDiskIoEngineConfig options;
+        options.SetDefaultBackend(TProto::SECTOR_MAP);
+        options.MutableSectorMap()->SetDelayWorkers(0);
+        options.MutableSectorMap()->SetSimulateTrimDelay(false);
+        TPDiskIOEngines engines(options);
+        auto a = MakeIntrusive<TPDiskConfig>("SectorMap:a", ui64{1}, ui32{1}, ui64{0});
+        a->SectorMap = MakeIntrusive<TSectorMap>();
+        auto b = MakeIntrusive<TPDiskConfig>("testlib/file-style-map", ui64{2}, ui32{2}, ui64{0});
+        b->SectorMap = MakeIntrusive<TSectorMap>();
+        UNIT_ASSERT(!TPDiskIOEngines({}).Select(*a));
+        auto shared = engines.Select(*a);
+        UNIT_ASSERT(shared);
+        UNIT_ASSERT_VALUES_EQUAL(shared->GetStats().Workers, 0);
+        UNIT_ASSERT(engines.Select(*b) == shared);
+        TProto override;
+        override.SetIoBackend(TProto::LEGACY);
+        b->Apply(&override);
+        UNIT_ASSERT(!engines.Select(*b));
+        override.SetIoBackend(TProto::SECTOR_MAP);
+        b->Apply(&override);
+        UNIT_ASSERT(engines.Select(*b) == shared);
+        override.SetIoBackend(TProto::IO_URING);
+        b->Apply(&override);
+        UNIT_ASSERT_EXCEPTION(engines.Select(*b), yexception);
+        b->SectorMap.Reset();
+        b->IoBackend = TProto::SECTOR_MAP;
+        UNIT_ASSERT_EXCEPTION(engines.Select(*b), yexception);
+        UNIT_ASSERT_EXCEPTION(ValidatePDiskIOEngine(*b, {}), yexception);
+    }
+
+    Y_UNIT_TEST(NativeEnginesAreSelectedAndSettingsAreNotPerDisk) {
+        NKikimrBlobStorage::TPDiskIoEngineConfig options;
+        options.MutableLibaio()->SetWorkers(2);
+        options.MutableLibaio()->SetQueueDepth(8);
+        options.MutableIoUring()->SetWorkers(1);
+        options.MutableIoUring()->SetQueueDepth(8);
+        TPDiskIOEngines engines(options);
+        auto disk = MakeIntrusive<TPDiskConfig>("/dev/test-nvme", ui64{1}, ui32{1}, ui64{0});
+        disk->IoBackend = TProto::LIBAIO;
+        const auto aio = engines.Select(*disk);
+        UNIT_ASSERT(aio);
+        UNIT_ASSERT_VALUES_EQUAL(aio->GetStats().Workers, 2);
+        UNIT_ASSERT(engines.Select(*disk) == aio);
+        if (NIOEngineTest::CreateNativeEngine(true)) {
+            disk->IoBackend = TProto::IO_URING;
+            const auto uring = engines.Select(*disk);
+            UNIT_ASSERT(uring && uring != aio);
+            UNIT_ASSERT_VALUES_EQUAL(uring->GetStats().Workers, 1);
+            UNIT_ASSERT(engines.Select(*disk) == uring);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitSetupErrorDoesNotSelectAnotherBackend) {
+        NKikimrBlobStorage::TPDiskIoEngineConfig options;
+        options.SetDefaultBackend(TProto::LIBAIO);
+        options.MutableIoUring()->SetWorkers(0);
+        TPDiskIOEngines engines(options);
+        auto disk = MakeIntrusive<TPDiskConfig>("/dev/test-nvme", ui64{1}, ui32{1}, ui64{0});
+        disk->IoBackend = TProto::IO_URING;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(engines.Select(*disk), yexception, "IO_URING");
+        disk->UseSpdkNvmeDriver = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(engines.Select(*disk), yexception, "SPDK");
     }
 }
 

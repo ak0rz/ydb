@@ -9,6 +9,7 @@
 #include "blobstorage_pdisk_data.h"
 
 #include "blobstorage_pdisk_abstract.h"
+#include "blobstorage_pdisk_factory.h"
 #include "blobstorage_pdisk_impl.h"
 
 #include <ydb/core/blobstorage/crypto/default.h>
@@ -45,6 +46,7 @@ public:
         bool EnablePDiskSpaceColorOverride = false;
         bool EnableTightPDiskSpaceColors = false;
         std::shared_ptr<NPDisk::IIOEngine> IOEngine;
+        std::optional<NKikimrBlobStorage::TPDiskIoEngineConfig> ConfiguredIOEngines;
     };
 
 private:
@@ -52,6 +54,8 @@ private:
     std::shared_ptr<NPDisk::IIoContextFactory> IoContext;
     THolder<TTestActorRuntime> Runtime;
     NPDisk::TPDisk *PDisk = nullptr;
+
+    void StartConfiguredPDisk(const TIntrusivePtr<TPDiskConfig>& cfg);
 
 public:
     TActorId Sender;
@@ -138,6 +142,11 @@ public:
         } else {
             Runtime->SetLogBackend(IsLowVerbose ? CreateStderrBackend() : CreateNullBackend());
         }
+        if (Settings.ConfiguredIOEngines) {
+            Runtime->SetupNodeSubSystems = [config = *Settings.ConfiguredIOEngines](ui32, TActorSystemSetup* setup) {
+                setup->RegisterSubSystem<IPDiskSubsystem>(CreateConfiguredPDiskSubsystem(config));
+            };
+        }
         Runtime->Initialize(TTestActorRuntime::TEgg{appData.Release(), nullptr, {}, {}, {}});
         Runtime->SetLogPriority(NKikimrServices::BS_PDISK, NLog::PRI_NOTICE);
         Runtime->SetLogPriority(NKikimrServices::BS_PDISK_SYSLOG, NLog::PRI_NOTICE);
@@ -187,6 +196,8 @@ public:
             ui64 size = ui64(10) << 40;
             TPDiskMockState::TPtr state(new TPDiskMockState((ui32)nodeId, (ui32)cfg->PDiskId, (ui64)cfg->PDiskGuid, (ui64)size, (ui32)cfg->ChunkSize));
             PDiskActor = Runtime->Register(CreatePDiskMockActor(state));
+        } else if (Settings.ConfiguredIOEngines) {
+            StartConfiguredPDisk(cfg);
         } else {
             auto mainCounters = TIntrusivePtr<::NMonitoring::TDynamicCounters>(new ::NMonitoring::TDynamicCounters());
             IActor* pDiskActor = CreatePDisk(cfg.Get(), MainKey, mainCounters, Settings.IOEngine);
